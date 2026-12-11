@@ -1,0 +1,125 @@
+import csv
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import RLock
+from zoneinfo import ZoneInfo
+
+from .model import ProcessedEvent
+
+
+class Storage:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = RLock()
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY,
+                source_event_id TEXT NOT NULL UNIQUE,
+                occurred_utc TEXT NOT NULL,
+                processed_utc TEXT NOT NULL,
+                database_name TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                pattern_id TEXT NOT NULL,
+                duration_ms REAL NOT NULL,
+                threshold_ms INTEGER NOT NULL,
+                event_name TEXT NOT NULL,
+                is_slow INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_events_time ON events(occurred_utc);
+            CREATE INDEX IF NOT EXISTS ix_events_report ON events(is_slow, database_name, pattern_id);
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                source_key TEXT PRIMARY KEY,
+                file_name TEXT,
+                file_offset INTEGER,
+                updated_utc TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(events)").fetchall()}
+        if "data_scope" not in columns:
+            self._db.execute("ALTER TABLE events ADD COLUMN data_scope TEXT NOT NULL DEFAULT 'Câu lệnh đã hoàn tất'")
+        self._db.commit()
+
+    def insert(self, event: ProcessedEvent) -> bool:
+        with self._lock:
+            try:
+                self._db.execute(
+                    """INSERT INTO events(source_event_id, occurred_utc, processed_utc, database_name,
+                       pattern, pattern_id, duration_ms, threshold_ms, event_name, is_slow, data_scope)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (event.source_event_id, event.occurred_utc.astimezone(timezone.utc).isoformat(),
+                     datetime.now(timezone.utc).isoformat(), event.database, event.pattern,
+                     event.pattern_id, float(event.duration_ms), event.threshold_ms,
+                     event.event_name, int(event.is_slow), event.data_scope),
+                )
+                self._db.commit()
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def list_slow(self, limit=500):
+        with self._lock:
+            return self._db.execute(
+                """SELECT occurred_utc, database_name, pattern, duration_ms, threshold_ms,
+                          event_name, data_scope
+                   FROM events WHERE is_slow=1 ORDER BY occurred_utc DESC LIMIT ?""", (limit,)
+            ).fetchall()
+
+    def report(self, start_utc: datetime, end_utc: datetime):
+        with self._lock:
+            return self._db.execute(
+                """SELECT database_name, pattern, pattern_id, COUNT(*) slow_count,
+                          AVG(duration_ms) avg_duration_ms, MAX(duration_ms) max_duration_ms,
+                          MAX(occurred_utc) latest_slow_utc,
+                          MIN(threshold_ms) min_threshold_ms, MAX(threshold_ms) max_threshold_ms
+                   FROM events WHERE is_slow=1 AND occurred_utc >= ? AND occurred_utc < ?
+                   GROUP BY database_name, pattern_id, pattern ORDER BY slow_count DESC, max_duration_ms DESC""",
+                (start_utc.astimezone(timezone.utc).isoformat(), end_utc.astimezone(timezone.utc).isoformat()),
+            ).fetchall()
+
+    def export_csv(self, path: Path, start_utc: datetime, end_utc: datetime, timezone_name="UTC"):
+        rows = self.report(start_utc, end_utc)
+        display_tz = ZoneInfo(timezone_name)
+        with Path(path).open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["database", "sql_pattern_or_procedure", "slow_count", "avg_duration_ms",
+                             "max_duration_ms", "latest_slow_time", "timezone", "min_threshold_ms", "max_threshold_ms"])
+            for r in rows:
+                latest = datetime.fromisoformat(r["latest_slow_utc"]).astimezone(display_tz).isoformat()
+                writer.writerow([r["database_name"], r["pattern"], r["slow_count"],
+                                 round(r["avg_duration_ms"], 3), round(r["max_duration_ms"], 3),
+                                 latest, timezone_name, r["min_threshold_ms"], r["max_threshold_ms"]])
+        return len(rows)
+
+    def get_checkpoint(self, key):
+        with self._lock:
+            return self._db.execute("SELECT file_name, file_offset FROM checkpoints WHERE source_key=?", (key,)).fetchone()
+
+    def set_checkpoint(self, key, file_name, file_offset):
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO checkpoints(source_key,file_name,file_offset,updated_utc) VALUES(?,?,?,?)
+                   ON CONFLICT(source_key) DO UPDATE SET file_name=excluded.file_name,
+                   file_offset=excluded.file_offset,updated_utc=excluded.updated_utc""",
+                (key, file_name, file_offset, datetime.now(timezone.utc).isoformat()),
+            )
+            self._db.commit()
+
+    def set_meta(self, key, value):
+        with self._lock:
+            self._db.execute("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+            self._db.commit()
+
+    def get_meta(self, key, default=None):
+        with self._lock:
+            row = self._db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+            return row[0] if row else default
+
+    def close(self):
+        with self._lock:
+            self._db.close()
