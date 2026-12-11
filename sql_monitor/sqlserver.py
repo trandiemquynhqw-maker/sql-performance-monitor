@@ -1,5 +1,22 @@
 import os
+import struct
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+SQL_SS_TIMESTAMPOFFSET = -155
+
+
+def _parse_datetimeoffset(raw_value):
+    # pyodbc has no built-in decoder for SQL Server's datetimeoffset (ODBC type -155);
+    # without this converter, any datetimeoffset column raises "ODBC SQL type -155 is
+    # not yet supported" (e.g. sys.query_store_runtime_stats.last_execution_time).
+    year, month, day, hour, minute, second, nanoseconds, tz_hour, tz_minute = struct.unpack(
+        "<6hI2h", raw_value
+    )
+    return datetime(
+        year, month, day, hour, minute, second, nanoseconds // 1000,
+        timezone(timedelta(hours=tz_hour, minutes=tz_minute)),
+    )
 
 
 class SqlServerError(RuntimeError):
@@ -65,11 +82,14 @@ def connect(config, runtime_password="", connector=None):
             raise SqlServerError("driver", "Chưa cài pyodbc. Chạy: python -m pip install -r requirements.txt") from exc
         connector = pyodbc.connect
     try:
-        return connector(connection_string(config, runtime_password), timeout=10)
+        cn = connector(connection_string(config, runtime_password), timeout=10)
     except SqlServerError:
         raise
     except Exception as exc:
         raise classify_error(exc) from exc
+    if hasattr(cn, "add_output_converter"):
+        cn.add_output_converter(SQL_SS_TIMESTAMPOFFSET, _parse_datetimeoffset)
+    return cn
 
 
 def check_connection(config, runtime_password="", connector=None):

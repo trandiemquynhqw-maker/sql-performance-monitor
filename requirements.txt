@@ -1,4 +1,6 @@
 Pillow>=10.0
 pystray>=0.19
 pyodbc>=5.0
+tzdata>=2024.1
+reportlab>=4.0
 
