@@ -7,10 +7,18 @@ from datetime import datetime, time, timedelta, timezone
 from tkinter import filedialog, messagebox, ttk
 from zoneinfo import ZoneInfo
 
+from .applog import get_logger, setup_logging
 from .config import AppConfig, ConfigStore
 from .monitor import Monitor
 from .report import build_pdf_report
-from .sources import QueryStoreReader, RunningRequestSource, ServerTraceSource, SqlServerXelSource
+from .sources import (
+    QueryStoreCorrelator,
+    QueryStoreReader,
+    RunningRequestSource,
+    ServerTraceSource,
+    SqlServerXelSource,
+    explain_physical_op,
+)
 from .sqlserver import check_connection
 from .storage import Storage
 
@@ -25,6 +33,7 @@ class App:
         self.root = root
         self.config_store = config_store or ConfigStore.default()
         self.storage = storage or Storage(self.config_store.path.parent / "history.db")
+        self.log = setup_logging(self.config_store.path.parent)
         self.messages = queue.Queue()
         self.tray = None
         self.exiting = False
@@ -32,6 +41,7 @@ class App:
             self.config_store, self.storage, self._source,
             lambda event: self.messages.put(("alert", event)),
             lambda state, detail: self.messages.put(("state", state, detail)),
+            lambda event: self.messages.put(("activity", event)),
         )
         self._build()
         self._load_form()
@@ -130,18 +140,38 @@ class App:
         ).grid(row=row, column=0, columnspan=2, sticky="w", pady=5)
         self.settings.columnconfigure(1, weight=1)
 
-        history_cols = ("time", "database", "scope", "pattern", "elapsed", "threshold", "source")
-        self.history_tree = ttk.Treeview(self.history, columns=history_cols, show="headings")
+        history_cols = ("time", "database", "category", "scope", "pattern", "elapsed", "threshold", "source", "reads", "writes")
         history_headers = [
             ("time", "Lúc phát hiện", 165), ("database", "Database", 110),
-            ("scope", "Cấp dữ liệu", 150), ("pattern", "Mẫu SQL / procedure", 390),
+            ("category", "Loại", 100), ("scope", "Cấp dữ liệu", 150), ("pattern", "Mẫu SQL / procedure", 390),
             ("elapsed", "Thời gian (ms)", 105), ("threshold", "Ngưỡng (ms)", 95),
-            ("source", "Nguồn", 110),
+            ("source", "Nguồn", 110), ("reads", "Reads", 90), ("writes", "Writes", 90),
         ]
+        history_table = ttk.Frame(self.history)
+        history_table.pack(fill="both", expand=True)
+        self.history_tree = ttk.Treeview(history_table, columns=history_cols, show="headings")
         for key, title, width in history_headers:
-            self.history_tree.heading(key, text=title); self.history_tree.column(key, width=width, anchor="w")
-        self.history_tree.pack(fill="both", expand=True)
-        ttk.Button(self.history, text="Làm mới", command=self.refresh_history).pack(anchor="w", pady=8)
+            self.history_tree.heading(key, text=title)
+            self.history_tree.column(key, width=width, anchor="w" if key == "pattern" else "center")
+        history_xscroll = ttk.Scrollbar(history_table, orient="horizontal", command=self.history_tree.xview)
+        self.history_tree.configure(xscrollcommand=history_xscroll.set)
+        self.history_tree.grid(row=0, column=0, sticky="nsew")
+        history_xscroll.grid(row=1, column=0, sticky="ew")
+        history_table.rowconfigure(0, weight=1)
+        history_table.columnconfigure(0, weight=1)
+        self._history_row_map = {}
+        history_buttons = ttk.Frame(self.history)
+        history_buttons.pack(anchor="w", pady=8)
+        ttk.Button(history_buttons, text="Làm mới", command=self.refresh_history).pack(side="left")
+        ttk.Button(
+            history_buttons, text="Xem nguyên nhân chậm", command=self._view_root_cause
+        ).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            self.history, foreground="#555", wraplength=1000,
+            text=("Chọn 1 dòng rồi bấm \"Xem nguyên nhân chậm\" để so khớp gần đúng với Query Store (plan + "
+                  "gợi ý thiếu index + wait stats) trong cửa sổ ±30 phút quanh lúc phát hiện. Đây là so khớp "
+                  "gần đúng theo dạng câu lệnh, không phải dữ liệu riêng cho đúng lần chạy có tham số này."),
+        ).pack(anchor="w")
 
         self.live_paused_var = tk.BooleanVar(value=False)
         live_top = ttk.Frame(self.live)
@@ -150,17 +180,20 @@ class App:
         ttk.Label(live_top, textvariable=self.live_count_var).pack(side="left")
         ttk.Checkbutton(live_top, text="Tạm dừng cập nhật", variable=self.live_paused_var).pack(side="left", padx=(16, 0))
         ttk.Button(live_top, text="Xoá", command=self._clear_live_feed).pack(side="left", padx=(16, 0))
-        live_cols = ("time", "database", "scope", "pattern", "elapsed", "threshold", "source")
+        live_cols = ("time", "database", "category", "scope", "pattern", "elapsed", "threshold", "source", "reads", "writes")
         self.live_tree = ttk.Treeview(self.live, columns=live_cols, show="headings")
         for key, title, width in history_headers:
-            self.live_tree.heading(key, text=title); self.live_tree.column(key, width=width, anchor="w")
+            self.live_tree.heading(key, text=title)
+            self.live_tree.column(key, width=width, anchor="w" if key == "pattern" else "center")
+        self.live_tree.tag_configure("slow", background="#ffe1e1")
         self.live_tree.pack(fill="both", expand=True)
         self._live_row_count = 0
         ttk.Label(
             self.live, foreground="#555", wraplength=1000,
-            text=("Hiển thị đúng những sự kiện tool đã bắt được theo filter/ngưỡng hiện tại, tự cập nhật ngay khi "
-                  "có sự kiện mới — không bắt thêm, không tăng tải server. Tick \"Tạm dừng cuộn\" để giữ nguyên "
-                  "màn hình khi cần đọc kỹ 1 dòng."),
+            text=("Hiển thị mọi sự kiện tool ghi nhận được (ở mode Request đang chạy: chỉ các lần vượt ngưỡng; ở "
+                  "mode SQL Trace: mọi RPC/Batch đã hoàn tất, kể cả câu nhanh nếu Ngưỡng thu thập Trace đặt thấp), "
+                  "tự cập nhật ngay khi có sự kiện mới — không bắt thêm, không tăng tải server. Dòng tô đỏ là dòng "
+                  "đã vượt ngưỡng cảnh báo. Tick \"Tạm dừng cập nhật\" để giữ nguyên màn hình khi cần đọc kỹ 1 dòng."),
         ).pack(anchor="w", pady=(8, 0))
 
         now = datetime.now()
@@ -227,12 +260,12 @@ class App:
         overview_cols = ("id", "pattern", "count", "avg", "max", "last")
         self.overview_tree = ttk.Treeview(tree_frame, columns=overview_cols, show="headings", selectmode="extended")
         overview_headers = [
-            ("id", "Query ID", 70, "e", False),
+            ("id", "Query ID", 70, "center", False),
             ("pattern", "Mẫu SQL / procedure (xem trước)", 520, "w", True),
-            ("count", "Số lượt chạy", 95, "e", False),
-            ("avg", "TB thực thi (ms)", 110, "e", False),
-            ("max", "Lâu nhất (ms)", 100, "e", False),
-            ("last", "Lần chạy cuối", 150, "w", False),
+            ("count", "Số lượt chạy", 95, "center", False),
+            ("avg", "TB thực thi (ms)", 110, "center", False),
+            ("max", "Lâu nhất (ms)", 100, "center", False),
+            ("last", "Lần chạy cuối", 150, "center", False),
         ]
         self._overview_sort_state = {}
         for key, title, width, anchor, stretch in overview_headers:
@@ -321,9 +354,14 @@ class App:
         try:
             self.save_settings(quiet=True)
             self.monitor.start()
-        except Exception as exc: messagebox.showerror("Không thể bắt đầu", str(exc))
+            self.log.info("Người dùng bấm Bắt đầu theo dõi (mode=%s)", self.config_store.get().mode)
+        except Exception as exc:
+            self.log.exception("Không thể bắt đầu theo dõi")
+            messagebox.showerror("Không thể bắt đầu", str(exc))
 
-    def stop(self): self.monitor.stop()
+    def stop(self):
+        self.monitor.stop()
+        self.log.info("Người dùng bấm Dừng theo dõi")
 
     def hide(self):
         if self.tray: self.root.withdraw()
@@ -360,6 +398,10 @@ class App:
                 msg = self.messages.get_nowait()
                 if msg[0] == "state":
                     self.state_var.set(msg[1]); self.detail_var.set(msg[2])
+                    if msg[1] == Monitor.DISCONNECTED and msg[2]:
+                        self.log.error("Monitor mất kết nối: %s", msg[2])
+                    else:
+                        self.log.info("Monitor trạng thái: %s %s", msg[1], msg[2])
                     if self.monitor.last_success_utc:
                         self.last_var.set("Lần đọc thành công gần nhất: " + self._local(self.monitor.last_success_utc))
                 elif msg[0] == "alert":
@@ -369,10 +411,22 @@ class App:
                               if running else f"Hoàn tất trong {float(event.duration_ms):.3f} ms")
                     text = (f"{self._local(event.occurred_utc)} — {event.database}\n{event.pattern}\n"
                             f"{timing} (ngưỡng {event.threshold_ms} ms)")
+                    self.log.warning(
+                        "CẢNH BÁO CHẬM [%s] db=%s category=%s %s reads=%s writes=%s pattern=%s",
+                        event.data_scope, event.database, event.category, timing, event.reads,
+                        event.writes, event.pattern,
+                    )
                     if self.tray:
                         try: self.tray.notify(text, "Request đang chạy chậm" if running else "Truy vấn đã hoàn tất chậm")
                         except Exception: pass
                     self.refresh_history()
+                elif msg[0] == "activity":
+                    event = msg[1]
+                    self.log.info(
+                        "activity db=%s category=%s duration_ms=%.0f reads=%s writes=%s slow=%s pattern=%s",
+                        event.database, event.category, float(event.duration_ms), event.reads,
+                        event.writes, event.is_slow, event.pattern,
+                    )
                     self._append_live_event(event)
                 elif msg[0] == "connection_check":
                     result = msg[1]
@@ -385,7 +439,13 @@ class App:
                     self._last_overview_rows = msg[1]
                     self._show_overview(self._last_overview_rows)
                 elif msg[0] == "overview_error":
+                    self.log.error("Lỗi tải Tổng quan Query Store: %s", msg[1])
                     self.overview_status_var.set(msg[1])
+                elif msg[0] == "root_cause":
+                    self._fill_root_cause_dialog(msg[1], msg[2])
+                elif msg[0] == "root_cause_error":
+                    self.log.error("Lỗi 'Xem nguyên nhân chậm': %s", msg[2])
+                    self._fail_root_cause_dialog(msg[1], msg[2])
         except queue.Empty: pass
         if not self.exiting: self.root.after(250, self._drain)
 
@@ -397,22 +457,33 @@ class App:
 
     def refresh_history(self):
         for item in self.history_tree.get_children(): self.history_tree.delete(item)
+        self._history_row_map = {}
         for row in self.storage.list_slow():
             source = "Đang chạy" if row["event_name"] == "running_request" else "Đã hoàn tất"
-            self.history_tree.insert("", "end", values=(
-                self._local(row["occurred_utc"]), row["database_name"], row["data_scope"], row["pattern"],
-                f'{row["duration_ms"]:.0f}', row["threshold_ms"], source,
+            item_id = self.history_tree.insert("", "end", values=(
+                self._local(row["occurred_utc"]), row["database_name"], row["category"], row["data_scope"], row["pattern"],
+                f'{row["duration_ms"]:.0f}', row["threshold_ms"], source, row["reads"], row["writes"],
             ))
+            occurred = datetime.fromisoformat(row["occurred_utc"])
+            if occurred.tzinfo is None:
+                occurred = occurred.replace(tzinfo=timezone.utc)
+            object_match = re.match(r"^PROC\s+([^\s:]+):?", row["pattern"])
+            self._history_row_map[item_id] = {
+                "occurred_utc": occurred, "database_name": row["database_name"], "pattern": row["pattern"],
+                "object_name": object_match.group(1) if object_match else "", "duration_ms": row["duration_ms"],
+                "reads": row["reads"], "writes": row["writes"], "rows_returned": row["rows_returned"],
+            }
 
     def _append_live_event(self, event):
         if self.live_paused_var.get():
             return
         running = event.event_name == "running_request"
         source = "Đang chạy" if running else "Đã hoàn tất"
+        tags = ("slow",) if event.is_slow else ()
         self.live_tree.insert("", 0, values=(
-            self._local(event.occurred_utc), event.database, event.data_scope, event.pattern,
-            f"{float(event.duration_ms):.0f}", event.threshold_ms, source,
-        ))
+            self._local(event.occurred_utc), event.database, event.category, event.data_scope, event.pattern,
+            f"{float(event.duration_ms):.0f}", event.threshold_ms, source, event.reads, event.writes,
+        ), tags=tags)
         self._live_row_count += 1
         max_rows = 2000
         children = self.live_tree.get_children()
@@ -425,6 +496,236 @@ class App:
         for item in self.live_tree.get_children(): self.live_tree.delete(item)
         self._live_row_count = 0
         self.live_count_var.set("Đang chờ sự kiện… (0 dòng)")
+
+    def _view_root_cause(self):
+        selection = self.history_tree.selection()
+        if not selection:
+            messagebox.showinfo("Xem nguyên nhân chậm", "Chọn một dòng trong bảng trước.")
+            return
+        row = self._history_row_map.get(selection[0])
+        if not row:
+            return
+        try:
+            config = self.save_settings(quiet=True)
+        except Exception as exc:
+            messagebox.showerror("Xem nguyên nhân chậm", str(exc))
+            return
+        password = self.password_var.get()
+        dialog = self._open_root_cause_dialog(row)
+
+        def work():
+            try:
+                result = QueryStoreCorrelator(config, password).correlate(
+                    row["pattern"], row["object_name"], row["occurred_utc"],
+                    actual={"duration_ms": float(row["duration_ms"]), "reads": row["reads"], "writes": row["writes"],
+                            "rows_returned": row["rows_returned"]},
+                )
+                self.messages.put(("root_cause", dialog, result))
+            except Exception as exc:
+                self.messages.put(("root_cause_error", dialog, str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _open_root_cause_dialog(self, row):
+        win = tk.Toplevel(self.root)
+        win.title("Xem nguyên nhân chậm")
+        win.geometry("860x560")
+        ttk.Label(
+            win, wraplength=820,
+            text=(f"Database: {row['database_name']}    Lúc phát hiện: {self._local(row['occurred_utc'])}    "
+                  f"Thời gian: {row['duration_ms']:.0f} ms    Reads: {row['reads']}    Writes: {row['writes']} "
+                  "(số liệu thực tế, đo trực tiếp từ SQL Trace cho đúng lần chạy này)"),
+        ).pack(anchor="w", padx=10, pady=(10, 4))
+        status_var = tk.StringVar(value="Đang tìm trong Query Store…")
+        ttk.Label(win, textvariable=status_var, foreground="#555", wraplength=820).pack(anchor="w", padx=10)
+        cols = ("query_id", "similarity", "object", "count", "max_ms")
+        cand_tree = ttk.Treeview(win, columns=cols, show="headings", height=6)
+        headers = [
+            ("query_id", "Query ID", 80), ("similarity", "Độ khớp", 80), ("object", "Procedure", 240),
+            ("count", "Số lượt (trong cửa sổ)", 160), ("max_ms", "Lâu nhất (ms)", 110),
+        ]
+        for key, title, width in headers:
+            cand_tree.heading(key, text=title)
+            cand_tree.column(key, width=width, anchor="center")
+        cand_tree.pack(fill="x", padx=10, pady=(6, 6))
+        detail = tk.Text(win, wrap="word", height=18, font=("Consolas", 10))
+        detail.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        detail.configure(state="disabled")
+        win._status_var = status_var
+        win._cand_tree = cand_tree
+        win._detail = detail
+        win._candidates = []
+        win._actual = {}
+
+        def on_select(_event=None):
+            selected = cand_tree.selection()
+            if not selected:
+                return
+            idx = cand_tree.index(selected[0])
+            self._render_root_cause_detail(win, win._candidates[idx])
+
+        cand_tree.bind("<<TreeviewSelect>>", on_select)
+        return win
+
+    def _fill_root_cause_dialog(self, dialog, result):
+        try:
+            dialog.winfo_exists()
+        except tk.TclError:
+            return
+        if not dialog.winfo_exists():
+            return
+        if result["status"] in ("unavailable", "no_match"):
+            dialog._status_var.set(result["message"])
+            return
+        candidates = result["candidates"]
+        dialog._candidates = candidates
+        dialog._actual = result.get("actual") or {}
+        plural = "mẫu khả dĩ" if len(candidates) > 1 else "mẫu khớp"
+        dialog._status_var.set(
+            f"Tìm thấy {len(candidates)} {plural} trong Query Store (so khớp gần đúng, cửa sổ ±30 phút). "
+            "Chọn một dòng để xem chi tiết."
+        )
+        for c in candidates:
+            dialog._cand_tree.insert("", "end", values=(
+                c["query_id"], f"{c['similarity'] * 100:.0f}%", c["object_name"] or "(ad-hoc)",
+                c["execution_count"], f"{c['max_duration_ms']:.0f}",
+            ))
+        children = dialog._cand_tree.get_children()
+        if children:
+            dialog._cand_tree.selection_set(children[0])
+            self._render_root_cause_detail(dialog, candidates[0])
+
+    def _fail_root_cause_dialog(self, dialog, message):
+        try:
+            if dialog.winfo_exists():
+                dialog._status_var.set(f"Lỗi: {message}")
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _summarize_root_cause(candidate, actual=None):
+        actual = actual or {}
+        breakdown = candidate.get("cost_breakdown") or []
+        waits = candidate["waits"]
+        total_wait = sum(ms for _, ms in waits) or 0
+        top_wait, top_wait_ms = (waits[0] if waits else (None, 0))
+        top_wait_pct = (top_wait_ms / total_wait * 100) if total_wait else 0
+
+        if not breakdown:
+            # No plan XML / cost data at all — fall back to wait stats alone.
+            if top_wait:
+                return (
+                    f"Không đọc được chi phí từng bước trong execution plan, nhưng thời gian chờ thực tế cho "
+                    f"thấy phần lớn ({top_wait_pct:.0f}%) là chờ \"{top_wait}\" — nguyên nhân nhiều khả năng nằm "
+                    "ở đây hơn là ở cách viết câu lệnh."
+                )
+            return (
+                "Không đủ dữ liệu (không đọc được plan, không có wait stats) để kết luận rõ nguyên nhân — thử "
+                "lại khi Query Store đã tích luỹ thêm dữ liệu cho câu lệnh này."
+            )
+
+        top = breakdown[0]
+        op = top["physical_op"] or "(?)"
+        pct = top["cost_percent"]
+        rows = top["estimate_rows"]
+        table = top["table"]
+        root_rows = candidate.get("root_estimate_rows")
+        is_system = table.split(".")[0].lower() == "sys" if table else False
+
+        lede = (
+            f"Theo chi phí ước tính của optimizer SQL Server, phần tốn nhất trong plan là \"{op}\""
+            + (f" trên {table}" if table else "") + f", chiếm {pct:.0f}% tổng chi phí của cả câu lệnh — tức "
+            f"{explain_physical_op(op)}."
+        )
+
+        extra = ""
+        is_scan_or_lookup = any(k in op.lower() for k in ("scan", "lookup"))
+        actual_rows = actual.get("rows_returned")
+        if is_scan_or_lookup and rows:
+            if actual_rows is not None and actual_rows > 0:
+                ratio = rows / actual_rows
+                if ratio >= 1.5:
+                    extra = f" Quét {rows:,.0f} dòng, lấy thực tế {actual_rows:,.0f} dòng (chênh lệch {ratio:,.1f} lần) — đọc dư thừa."
+                else:
+                    extra = f" Quét {rows:,.0f} dòng, lấy thực tế {actual_rows:,.0f} dòng — không phải đọc dư thừa."
+            else:
+                extra = (
+                    f" Quét ước tính {rows:,.0f} dòng. Chưa có số dòng thực tế đã lấy cho lần chạy này (dòng dữ "
+                    "liệu cũ, ghi trước khi tool bật đo số dòng thực tế) nên chưa thể kết luận có đọc dư thừa hay "
+                    "không — hãy chạy lại và xem một cảnh báo mới để có kết luận chính xác."
+                )
+        if is_system:
+            extra += (
+                " Đây là bảng hệ thống của SQL Server (metadata/schema) — không thể tạo index; nếu app gọi câu "
+                "này lặp lại nhiều lần (ví dụ ORM đọc lại cấu trúc bảng mỗi request), nên cân nhắc cache kết quả "
+                "ở phía ứng dụng."
+            )
+        elif is_scan_or_lookup and candidate["missing_indexes"]:
+            extra += " SQL Server có gợi ý tạo index liên quan (xem chi tiết bên dưới) — có thể giúp giảm chi phí này."
+
+        wait_note = ""
+        if top_wait:
+            wait_note = f" Thời gian chờ thực tế cũng cho thấy phần lớn ({top_wait_pct:.0f}%) là chờ \"{top_wait}\"."
+
+        confidence_note = ""
+        actual_reads = actual.get("reads")
+        qs_avg_reads = candidate.get("qs_avg_reads")
+        if actual_reads is not None and qs_avg_reads:
+            ratio = actual_reads / qs_avg_reads if qs_avg_reads > 0 else None
+            if ratio is not None:
+                if 0.3 <= ratio <= 3:
+                    confidence_note = (
+                        f" Đối chiếu với số liệu thực tế: lần chạy này đọc {actual_reads:,} trang dữ liệu (Reads), "
+                        f"khá khớp với trung bình {qs_avg_reads:,.0f} trang mà Query Store đo được cho plan này — "
+                        "củng cố rằng đây đúng là plan đã chạy ở lần này."
+                    )
+                else:
+                    confidence_note = (
+                        f" Lưu ý: lần chạy này đọc {actual_reads:,} trang dữ liệu (Reads) thực tế, trong khi Query "
+                        f"Store đo trung bình {qs_avg_reads:,.0f} trang cho plan khớp được — chênh lệch khá nhiều, "
+                        "nên kết quả so khớp này có độ tin cậy không cao, chỉ mang tính tham khảo."
+                    )
+
+        return lede + extra + wait_note + confidence_note
+
+    def _render_root_cause_detail(self, dialog, candidate):
+        lines = ["Mẫu SQL (Query Store, đã ẩn tham số):", candidate["pattern"], ""]
+        breakdown = candidate.get("cost_breakdown") or []
+        if breakdown:
+            lines.append("Chi phí từng bước trong execution plan (theo ước tính của optimizer, xếp từ tốn nhất):")
+            for b in breakdown[:5]:
+                if b["cost_percent"] < 1:
+                    continue
+                rows_text = f"{b['estimate_rows']:,.0f} dòng" if b["estimate_rows"] is not None else "? dòng"
+                table_text = f" trên {b['table']}" if b["table"] else ""
+                lines.append(f"  - {b['physical_op']}{table_text}: {b['cost_percent']:.0f}% chi phí (ước tính {rows_text})")
+            actual_rows = (getattr(dialog, "_actual", {}) or {}).get("rows_returned")
+            if actual_rows is not None:
+                lines.append(f"  Số dòng thực tế câu lệnh đã lấy (đo từ SQL Trace): {actual_rows:,} dòng.")
+        else:
+            lines.append("Không đọc được chi phí từng bước (không có plan XML hoặc plan không có dữ liệu chi phí).")
+        lines.append("")
+        if candidate["missing_indexes"]:
+            lines.append("⚠ SQL Server gợi ý thiếu index (câu lệnh đầy đủ, chỉ cần đặt lại tên index cho phù hợp):")
+            for h in candidate["missing_indexes"]:
+                lines.append(f"  - [Mức ảnh hưởng ước tính ~{h['impact_percent']}%] {h['statement']}")
+        else:
+            lines.append("SQL Server không gợi ý thiếu index cho plan này.")
+        lines.append("")
+        if candidate["waits"]:
+            total = sum(ms for _, ms in candidate["waits"]) or 1
+            lines.append("Phân bổ thời gian chờ thực tế (gộp theo plan, trong cửa sổ thời gian):")
+            for name, ms in candidate["waits"]:
+                lines.append(f"  - {name}: {ms:.0f} ms ({ms / total * 100:.0f}%)")
+        else:
+            lines.append("Không có dữ liệu wait stats cho plan này (cần SQL Server 2017+ và đủ dữ liệu Query Store).")
+        lines.append("")
+        lines.append("Kết luận dễ hiểu:")
+        lines.append(self._summarize_root_cause(candidate, getattr(dialog, "_actual", {})))
+        dialog._detail.configure(state="normal")
+        dialog._detail.delete("1.0", "end")
+        dialog._detail.insert("1.0", "\n".join(lines))
+        dialog._detail.configure(state="disabled")
 
     def refresh_overview(self):
         try:

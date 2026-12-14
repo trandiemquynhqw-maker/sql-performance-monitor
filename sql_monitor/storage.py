@@ -43,6 +43,14 @@ class Storage:
         columns = {row[1] for row in self._db.execute("PRAGMA table_info(events)").fetchall()}
         if "data_scope" not in columns:
             self._db.execute("ALTER TABLE events ADD COLUMN data_scope TEXT NOT NULL DEFAULT 'Câu lệnh đã hoàn tất'")
+        if "reads" not in columns:
+            self._db.execute("ALTER TABLE events ADD COLUMN reads INTEGER NOT NULL DEFAULT 0")
+        if "writes" not in columns:
+            self._db.execute("ALTER TABLE events ADD COLUMN writes INTEGER NOT NULL DEFAULT 0")
+        if "category" not in columns:
+            self._db.execute("ALTER TABLE events ADD COLUMN category TEXT NOT NULL DEFAULT 'OTHER'")
+        if "rows_returned" not in columns:
+            self._db.execute("ALTER TABLE events ADD COLUMN rows_returned INTEGER")
         self._db.commit()
 
     def insert(self, event: ProcessedEvent) -> bool:
@@ -50,12 +58,14 @@ class Storage:
             try:
                 self._db.execute(
                     """INSERT INTO events(source_event_id, occurred_utc, processed_utc, database_name,
-                       pattern, pattern_id, duration_ms, threshold_ms, event_name, is_slow, data_scope)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       pattern, pattern_id, duration_ms, threshold_ms, event_name, is_slow, data_scope,
+                       reads, writes, category, rows_returned)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (event.source_event_id, event.occurred_utc.astimezone(timezone.utc).isoformat(),
                      datetime.now(timezone.utc).isoformat(), event.database, event.pattern,
                      event.pattern_id, float(event.duration_ms), event.threshold_ms,
-                     event.event_name, int(event.is_slow), event.data_scope),
+                     event.event_name, int(event.is_slow), event.data_scope,
+                     event.reads, event.writes, event.category, event.rows_returned),
                 )
                 self._db.commit()
                 return True
@@ -66,7 +76,7 @@ class Storage:
         with self._lock:
             return self._db.execute(
                 """SELECT occurred_utc, database_name, pattern, duration_ms, threshold_ms,
-                          event_name, data_scope
+                          event_name, data_scope, reads, writes, category, rows_returned
                    FROM events WHERE is_slow=1 ORDER BY occurred_utc DESC LIMIT ?""", (limit,)
             ).fetchall()
 

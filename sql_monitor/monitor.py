@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from .model import ProcessedEvent
-from .sanitize import is_excluded, safe_pattern
+from .sanitize import classify_statement, is_excluded, safe_pattern
 
 
 class Monitor:
@@ -11,12 +11,13 @@ class Monitor:
     RUNNING = "Đang theo dõi"
     DISCONNECTED = "Mất kết nối"
 
-    def __init__(self, config_store, storage, source_factory, on_alert=None, on_state=None):
+    def __init__(self, config_store, storage, source_factory, on_alert=None, on_state=None, on_activity=None):
         self.config_store = config_store
         self.storage = storage
         self.source_factory = source_factory
         self.on_alert = on_alert or (lambda event: None)
         self.on_state = on_state or (lambda state, detail: None)
+        self.on_activity = on_activity or (lambda event: None)
         self.state = self.STOPPED
         self.last_success_utc = None
         self.last_error = ""
@@ -66,7 +67,8 @@ class Monitor:
         if is_excluded(combined, config.exclude_patterns):
             return None
         object_for_pattern = "" if event.event_name == "running_request" and event.statement else event.object_name
-        pattern, pattern_id = safe_pattern(event.statement, object_for_pattern, event.query_hash)
+        pattern, pattern_id = safe_pattern(event.statement, object_for_pattern, event.query_hash, redact=False)
+        category = classify_statement(event.statement, event.object_name)
         slow = event.duration_ms >= Decimal(config.threshold_ms)
         # Running requests are sampled repeatedly. Do not persist them before
         # crossing the threshold, otherwise the unique execution id would block
@@ -78,8 +80,12 @@ class Monitor:
             database=event.database, pattern=pattern, pattern_id=pattern_id,
             duration_ms=event.duration_ms, threshold_ms=config.threshold_ms,
             event_name=event.event_name, is_slow=slow, data_scope=event.data_scope,
+            reads=event.reads, writes=event.writes, category=category,
+            rows_returned=event.rows_returned,
         )
         inserted = self.storage.insert(processed)
-        if inserted and slow:
-            self.on_alert(processed)
+        if inserted:
+            self.on_activity(processed)
+            if slow:
+                self.on_alert(processed)
         return processed if inserted else None

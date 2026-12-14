@@ -64,7 +64,7 @@ Nguồn chỉ lấy request của database đã chọn, loại chính session c�
 Khi `total_elapsed_time >= ngưỡng`, tool:
 
 - tạo đúng một cảnh báo cho lượt thực thi dựa trên `session_id + request_id + start_time`;
-- chuẩn hóa SQL, thay literal chuỗi/số/hex bằng `?`;
+- ghi lại câu lệnh đầy đủ, **bao gồm giá trị tham số/literal thật** (không ẩn thành `?`) — xem cảnh báo bảo mật bên dưới;
 - ghi cấp dữ liệu là **Câu lệnh đang thực thi** hoặc **Toàn batch/procedure**;
 - hiển thị **Đã chạy X ms lúc phát hiện**;
 - gửi thông báo Windows và lưu vào tab **Cảnh báo đã phát**.
@@ -72,6 +72,8 @@ Khi `total_elapsed_time >= ngưỡng`, tool:
 Ngưỡng mặc định là 1.000 ms và thay đổi có hiệu lực ở lần đọc kế tiếp, không tính lại lịch sử. Khi cửa sổ ẩn xuống khay, monitor và cảnh báo vẫn chạy.
 
 Đây là lấy mẫu trạng thái hiện tại. Request bắt đầu và kết thúc giữa hai chu kỳ có thể bị bỏ sót. `total_elapsed_time` là thời gian của request tại lần đọc, không được diễn giải thành duration riêng của statement nếu nguồn chỉ xác định được cả batch/procedure.
+
+**Cảnh báo bảo mật:** tab **Cảnh báo đã phát** và **Hoạt động Real-time** lưu nguyên văn câu lệnh SQL, kể cả giá trị tham số thật (tên, ngày sinh, số điện thoại, SSN... nếu ứng dụng đang theo dõi xử lý các dữ liệu đó). File `history.db` trên máy chạy tool vì vậy có thể chứa dữ liệu khách hàng nhạy cảm dưới dạng văn bản thường. Hãy tự giới hạn quyền truy cập máy chạy tool và cân nhắc chính sách tuân thủ (GDPR/PII) trước khi bật theo dõi trên môi trường có dữ liệu thật.
 
 ## Tổng quan Query Store
 

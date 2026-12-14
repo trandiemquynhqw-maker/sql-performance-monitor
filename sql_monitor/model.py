@@ -15,6 +15,9 @@ class QueryEvent:
     application: str = ""
     event_name: str = "sql_batch_completed"
     data_scope: str = "Câu lệnh đã hoàn tất"
+    reads: int = 0
+    writes: int = 0
+    rows_returned: int | None = None
 
     def __post_init__(self):
         if self.occurred_utc.tzinfo is None:
@@ -33,3 +36,7 @@ class ProcessedEvent:
     event_name: str
     is_slow: bool
     data_scope: str = "Câu lệnh đã hoàn tất"
+    reads: int = 0
+    writes: int = 0
+    category: str = "OTHER"
+    rows_returned: int | None = None
