@@ -1,3 +1,4 @@
+import csv
 import os
 import queue
 import re
@@ -67,11 +68,15 @@ class App:
         self.history = ttk.Frame(tabs, padding=14)
         self.live = ttk.Frame(tabs, padding=14)
         self.overview = ttk.Frame(tabs, padding=14)
+        self.rootcause_report = ttk.Frame(tabs, padding=14)
+        self.daily_report = ttk.Frame(tabs, padding=14)
         tabs.add(self.dashboard, text="Theo dõi")
         tabs.add(self.settings, text="Kết nối & Cài đặt")
         tabs.add(self.history, text="Cảnh báo đã phát")
         tabs.add(self.live, text="Hoạt động Real-time")
         tabs.add(self.overview, text="Tổng quan Query Store")
+        tabs.add(self.rootcause_report, text="Báo cáo nguyên nhân chậm")
+        tabs.add(self.daily_report, text="Báo cáo theo ngày")
 
         self.state_var = tk.StringVar(value=Monitor.STOPPED)
         self.detail_var = tk.StringVar(value="")
@@ -150,8 +155,9 @@ class App:
         history_table = ttk.Frame(self.history)
         history_table.pack(fill="both", expand=True)
         self.history_tree = ttk.Treeview(history_table, columns=history_cols, show="headings")
+        self._history_sort_state = {}
         for key, title, width in history_headers:
-            self.history_tree.heading(key, text=title)
+            self.history_tree.heading(key, text=title, command=lambda c=key: self._sort_tree(self.history_tree, c, self._history_sort_state))
             self.history_tree.column(key, width=width, anchor="w" if key == "pattern" else "center")
         history_xscroll = ttk.Scrollbar(history_table, orient="horizontal", command=self.history_tree.xview)
         self.history_tree.configure(xscrollcommand=history_xscroll.set)
@@ -182,8 +188,9 @@ class App:
         ttk.Button(live_top, text="Xoá", command=self._clear_live_feed).pack(side="left", padx=(16, 0))
         live_cols = ("time", "database", "category", "scope", "pattern", "elapsed", "threshold", "source", "reads", "writes")
         self.live_tree = ttk.Treeview(self.live, columns=live_cols, show="headings")
+        self._live_sort_state = {}
         for key, title, width in history_headers:
-            self.live_tree.heading(key, text=title)
+            self.live_tree.heading(key, text=title, command=lambda c=key: self._sort_tree(self.live_tree, c, self._live_sort_state))
             self.live_tree.column(key, width=width, anchor="w" if key == "pattern" else "center")
         self.live_tree.tag_configure("slow", background="#ffe1e1")
         self.live_tree.pack(fill="both", expand=True)
@@ -280,6 +287,103 @@ class App:
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
         self.overview_tree.bind("<<TreeviewSelect>>", self._on_overview_select)
+
+        rc_top = ttk.Frame(self.rootcause_report)
+        rc_top.pack(fill="x", pady=(0, 8))
+        ttk.Button(rc_top, text="Làm mới", command=self.refresh_root_cause_reports).pack(side="left")
+        ttk.Button(rc_top, text="Xuất CSV", command=self.export_root_cause_csv).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            self.rootcause_report, foreground="#555", wraplength=1000,
+            text=("Báo cáo được lưu thủ công: mở \"Cảnh báo đã phát\" → chọn 1 dòng → \"Xem nguyên nhân chậm\" → "
+                  "chọn 1 mẫu khớp trong Query Store → bấm \"Lưu vào báo cáo\". Mỗi dòng ở đây giữ ngưỡng đã đặt, "
+                  "thời gian chạy thực tế đo được, và gợi ý CREATE INDEX lấy nguyên văn từ execution plan của SQL "
+                  "Server tại thời điểm lưu (không phải suy diễn lại sau này)."),
+        ).pack(anchor="w", pady=(0, 8))
+        rc_tree_frame = ttk.Frame(self.rootcause_report)
+        rc_tree_frame.pack(fill="both", expand=True)
+        rc_cols = ("time", "database", "pattern", "object", "threshold", "duration", "reads", "writes", "similarity", "missing_count")
+        rc_headers = [
+            ("time", "Lúc phát hiện", 160), ("database", "Database", 100), ("pattern", "Mẫu SQL / procedure", 320),
+            ("object", "Procedure", 150), ("threshold", "Ngưỡng (ms)", 95), ("duration", "Thời gian thực tế (ms)", 130),
+            ("reads", "Reads", 80), ("writes", "Writes", 80), ("similarity", "Độ khớp QS", 90),
+            ("missing_count", "Số gợi ý index", 100),
+        ]
+        self.rootcause_tree = ttk.Treeview(rc_tree_frame, columns=rc_cols, show="headings")
+        self._rootcause_sort_state = {}
+        for key, title, width in rc_headers:
+            self.rootcause_tree.heading(key, text=title, command=lambda c=key: self._sort_tree(self.rootcause_tree, c, self._rootcause_sort_state))
+            self.rootcause_tree.column(key, width=width, anchor="w" if key == "pattern" else "center")
+        rc_vsb = ttk.Scrollbar(rc_tree_frame, orient="vertical", command=self.rootcause_tree.yview)
+        rc_hsb = ttk.Scrollbar(rc_tree_frame, orient="horizontal", command=self.rootcause_tree.xview)
+        self.rootcause_tree.configure(yscrollcommand=rc_vsb.set, xscrollcommand=rc_hsb.set)
+        self.rootcause_tree.grid(row=0, column=0, sticky="nsew")
+        rc_vsb.grid(row=0, column=1, sticky="ns")
+        rc_hsb.grid(row=1, column=0, sticky="ew")
+        rc_tree_frame.rowconfigure(0, weight=1)
+        rc_tree_frame.columnconfigure(0, weight=1)
+        self._rootcause_row_map = {}
+        self.rootcause_tree.bind("<<TreeviewSelect>>", self._on_root_cause_report_select)
+
+        rc_detail_frame = ttk.Frame(self.rootcause_report)
+        rc_detail_frame.pack(fill="both", pady=(8, 0))
+        ttk.Label(rc_detail_frame, text="Chi tiết đã lưu (gồm câu CREATE INDEX nguyên văn):").pack(anchor="w")
+        self.rootcause_detail_text = tk.Text(rc_detail_frame, height=10, wrap="word", font=("Consolas", 10), undo=False)
+        self.rootcause_detail_text.pack(fill="both", expand=True)
+        self.rootcause_detail_text.configure(state="disabled")
+
+        now = datetime.now()
+        self.daily_from_var = tk.StringVar(value=now.replace(day=1, hour=0, minute=0).strftime("%Y-%m-%d %H:%M"))
+        self.daily_to_var = tk.StringVar(value=now.strftime("%Y-%m-%d %H:%M"))
+        daily_filters = ttk.Frame(self.daily_report)
+        daily_filters.pack(fill="x", pady=(0, 8))
+        ttk.Label(daily_filters, text="Từ").pack(side="left")
+        ttk.Entry(daily_filters, textvariable=self.daily_from_var, width=18).pack(side="left", padx=6)
+        ttk.Label(daily_filters, text="Đến").pack(side="left")
+        ttk.Entry(daily_filters, textvariable=self.daily_to_var, width=18).pack(side="left", padx=6)
+        ttk.Button(daily_filters, text="Tải báo cáo", command=self.refresh_daily_report).pack(side="left", padx=8)
+        ttk.Button(daily_filters, text="Xuất CSV", command=self.export_daily_report_csv).pack(side="left", padx=(8, 0))
+        self.daily_report_status_var = tk.StringVar(value="Chưa tải báo cáo.")
+        ttk.Label(self.daily_report, textvariable=self.daily_report_status_var, wraplength=1000).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            self.daily_report, foreground="#555", wraplength=1000,
+            text=("Tổng hợp tự động mỗi ngày từ các lần vượt ngưỡng đã ghi nhận — không cần bấm lưu thủ công. "
+                  "Gợi ý CREATE INDEX (nếu có) được tool tự chạy so khớp Query Store và lưu lại ngay khi cảnh báo "
+                  "xảy ra (xem tab \"Báo cáo nguyên nhân chậm\" để biết nguồn), rồi gộp theo ngày/database/mẫu ở đây, "
+                  "giống cách SSMS nhóm Query Store theo từng interval thời gian."),
+        ).pack(anchor="w", pady=(0, 8))
+        self._daily_report_groups = []
+        self._daily_row_map = {}
+
+        daily_tree_frame = ttk.Frame(self.daily_report)
+        daily_tree_frame.pack(fill="both", expand=True)
+        daily_cols = ("day", "database", "pattern", "slow_count", "avg", "max", "min_threshold", "max_threshold", "missing_count")
+        daily_headers = [
+            ("day", "Ngày", 95), ("database", "Database", 100), ("pattern", "Mẫu SQL / procedure", 320),
+            ("slow_count", "Số lần vượt ngưỡng", 130), ("avg", "TB (ms)", 90), ("max", "Lâu nhất (ms)", 100),
+            ("min_threshold", "Ngưỡng min (ms)", 110), ("max_threshold", "Ngưỡng max (ms)", 110),
+            ("missing_count", "Số gợi ý index", 100),
+        ]
+        self.daily_tree = ttk.Treeview(daily_tree_frame, columns=daily_cols, show="headings")
+        self._daily_sort_state = {}
+        for key, title, width in daily_headers:
+            self.daily_tree.heading(key, text=title, command=lambda c=key: self._sort_tree(self.daily_tree, c, self._daily_sort_state))
+            self.daily_tree.column(key, width=width, anchor="w" if key == "pattern" else "center")
+        daily_vsb = ttk.Scrollbar(daily_tree_frame, orient="vertical", command=self.daily_tree.yview)
+        daily_hsb = ttk.Scrollbar(daily_tree_frame, orient="horizontal", command=self.daily_tree.xview)
+        self.daily_tree.configure(yscrollcommand=daily_vsb.set, xscrollcommand=daily_hsb.set)
+        self.daily_tree.grid(row=0, column=0, sticky="nsew")
+        daily_vsb.grid(row=0, column=1, sticky="ns")
+        daily_hsb.grid(row=1, column=0, sticky="ew")
+        daily_tree_frame.rowconfigure(0, weight=1)
+        daily_tree_frame.columnconfigure(0, weight=1)
+        self.daily_tree.bind("<<TreeviewSelect>>", self._on_daily_report_select)
+
+        daily_detail_frame = ttk.Frame(self.daily_report)
+        daily_detail_frame.pack(fill="both", pady=(8, 0))
+        ttk.Label(daily_detail_frame, text="Gợi ý CREATE INDEX đã ghi nhận cho dòng đã chọn (nguyên văn):").pack(anchor="w")
+        self.daily_detail_text = tk.Text(daily_detail_frame, height=8, wrap="word", font=("Consolas", 10), undo=False)
+        self.daily_detail_text.pack(fill="both", expand=True)
+        self.daily_detail_text.configure(state="disabled")
 
     def _form_config(self):
         mode = {XEL_LABEL: "xel", TRACE_LABEL: "sqlserver"}.get(self.mode_var.get(), "running")
@@ -420,6 +524,9 @@ class App:
                         try: self.tray.notify(text, "Request đang chạy chậm" if running else "Truy vấn đã hoàn tất chậm")
                         except Exception: pass
                     self.refresh_history()
+                    self._auto_save_root_cause(event)
+                elif msg[0] == "root_cause_saved":
+                    self.refresh_root_cause_reports()
                 elif msg[0] == "activity":
                     event = msg[1]
                     self.log.info(
@@ -469,8 +576,10 @@ class App:
                 occurred = occurred.replace(tzinfo=timezone.utc)
             object_match = re.match(r"^PROC\s+([^\s:]+):?", row["pattern"])
             self._history_row_map[item_id] = {
+                "source_event_id": row["source_event_id"],
                 "occurred_utc": occurred, "database_name": row["database_name"], "pattern": row["pattern"],
                 "object_name": object_match.group(1) if object_match else "", "duration_ms": row["duration_ms"],
+                "threshold_ms": row["threshold_ms"],
                 "reads": row["reads"], "writes": row["writes"], "rows_returned": row["rows_returned"],
             }
 
@@ -548,21 +657,32 @@ class App:
             cand_tree.heading(key, text=title)
             cand_tree.column(key, width=width, anchor="center")
         cand_tree.pack(fill="x", padx=10, pady=(6, 6))
-        detail = tk.Text(win, wrap="word", height=18, font=("Consolas", 10))
-        detail.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        detail = tk.Text(win, wrap="word", height=16, font=("Consolas", 10))
+        detail.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         detail.configure(state="disabled")
+        save_row = ttk.Frame(win)
+        save_row.pack(fill="x", padx=10, pady=(0, 10))
+        save_status_var = tk.StringVar(value="")
+        ttk.Button(
+            save_row, text="Lưu vào báo cáo",
+            command=lambda: self._save_root_cause_report(win, save_status_var),
+        ).pack(side="left")
+        ttk.Label(save_row, textvariable=save_status_var, foreground="#1769aa").pack(side="left", padx=(10, 0))
         win._status_var = status_var
         win._cand_tree = cand_tree
         win._detail = detail
         win._candidates = []
         win._actual = {}
+        win._alert_row = row
+        win._selected_candidate = None
 
         def on_select(_event=None):
             selected = cand_tree.selection()
             if not selected:
                 return
             idx = cand_tree.index(selected[0])
-            self._render_root_cause_detail(win, win._candidates[idx])
+            win._selected_candidate = win._candidates[idx]
+            self._render_root_cause_detail(win, win._selected_candidate)
 
         cand_tree.bind("<<TreeviewSelect>>", on_select)
         return win
@@ -688,7 +808,7 @@ class App:
 
         return lede + extra + wait_note + confidence_note
 
-    def _render_root_cause_detail(self, dialog, candidate):
+    def _build_root_cause_detail_text(self, candidate, actual):
         lines = ["Mẫu SQL (Query Store, đã ẩn tham số):", candidate["pattern"], ""]
         breakdown = candidate.get("cost_breakdown") or []
         if breakdown:
@@ -699,7 +819,7 @@ class App:
                 rows_text = f"{b['estimate_rows']:,.0f} dòng" if b["estimate_rows"] is not None else "? dòng"
                 table_text = f" trên {b['table']}" if b["table"] else ""
                 lines.append(f"  - {b['physical_op']}{table_text}: {b['cost_percent']:.0f}% chi phí (ước tính {rows_text})")
-            actual_rows = (getattr(dialog, "_actual", {}) or {}).get("rows_returned")
+            actual_rows = (actual or {}).get("rows_returned")
             if actual_rows is not None:
                 lines.append(f"  Số dòng thực tế câu lệnh đã lấy (đo từ SQL Trace): {actual_rows:,} dòng.")
         else:
@@ -721,11 +841,247 @@ class App:
             lines.append("Không có dữ liệu wait stats cho plan này (cần SQL Server 2017+ và đủ dữ liệu Query Store).")
         lines.append("")
         lines.append("Kết luận dễ hiểu:")
-        lines.append(self._summarize_root_cause(candidate, getattr(dialog, "_actual", {})))
+        lines.append(self._summarize_root_cause(candidate, actual or {}))
+        return "\n".join(lines)
+
+    def _render_root_cause_detail(self, dialog, candidate):
+        text = self._build_root_cause_detail_text(candidate, getattr(dialog, "_actual", {}))
         dialog._detail.configure(state="normal")
         dialog._detail.delete("1.0", "end")
-        dialog._detail.insert("1.0", "\n".join(lines))
+        dialog._detail.insert("1.0", text)
         dialog._detail.configure(state="disabled")
+
+    def _persist_root_cause_match(self, *, source_event_id, occurred_utc, database_name, threshold_ms,
+                                   duration_ms, reads, writes, candidate, actual):
+        actual = actual or {}
+        detail_text = self._build_root_cause_detail_text(candidate, actual)
+        missing = candidate.get("missing_indexes") or []
+        missing_text = "\n".join(
+            f"-- Mức ảnh hưởng ước tính ~{h['impact_percent']}%\n{h['statement']};" for h in missing
+        )
+        self.storage.save_root_cause_report({
+            "source_event_id": source_event_id,
+            "query_id": str(candidate["query_id"]),
+            "saved_utc": datetime.now(timezone.utc).isoformat(),
+            "occurred_utc": occurred_utc.astimezone(timezone.utc).isoformat(),
+            "database_name": database_name,
+            "pattern": candidate["pattern"],
+            "object_name": candidate.get("object_name") or "",
+            "threshold_ms": int(threshold_ms or 0),
+            "duration_ms": float(duration_ms),
+            "reads": int(actual.get("reads") if actual.get("reads") is not None else (reads or 0)),
+            "writes": int(actual.get("writes") if actual.get("writes") is not None else (writes or 0)),
+            "rows_returned": actual.get("rows_returned"),
+            "similarity": candidate.get("similarity"),
+            "missing_index_count": len(missing),
+            "missing_index_statements": missing_text,
+            "detail_text": detail_text,
+        })
+        return len(missing)
+
+    def _save_root_cause_report(self, dialog, status_var):
+        candidate = getattr(dialog, "_selected_candidate", None)
+        if not candidate:
+            status_var.set("Chọn một mẫu khớp trong bảng trước.")
+            return
+        row = dialog._alert_row
+        actual = getattr(dialog, "_actual", {}) or {}
+        missing_count = self._persist_root_cause_match(
+            source_event_id=row["source_event_id"], occurred_utc=row["occurred_utc"],
+            database_name=row["database_name"], threshold_ms=row.get("threshold_ms"),
+            duration_ms=row["duration_ms"], reads=row.get("reads"), writes=row.get("writes"),
+            candidate=candidate, actual=actual,
+        )
+        status_var.set(f"Đã lưu vào Báo cáo nguyên nhân chậm ({missing_count} gợi ý index).")
+        self.refresh_root_cause_reports()
+
+    def _auto_save_root_cause(self, event):
+        """Best-effort, fully automatic: run the same Query Store correlation
+        as "Xem nguyên nhân chậm" for every new slow alert and persist the
+        top match, so the daily/root-cause reports fill in without the user
+        ever opening that dialog. Silently does nothing if Query Store is
+        unavailable or no match is found — this must never interrupt
+        monitoring."""
+        try:
+            config = self.save_settings(quiet=True)
+        except Exception:
+            return
+        password = self.password_var.get()
+        object_match = re.match(r"^PROC\s+([^\s:]+):?", event.pattern or "")
+        object_name = object_match.group(1) if object_match else ""
+        actual = {
+            "duration_ms": float(event.duration_ms), "reads": event.reads,
+            "writes": event.writes, "rows_returned": event.rows_returned,
+        }
+
+        def work():
+            try:
+                result = QueryStoreCorrelator(config, password).correlate(
+                    event.pattern, object_name, event.occurred_utc, actual=actual,
+                )
+                if result.get("status") != "ok" or not result.get("candidates"):
+                    return
+                candidate = result["candidates"][0]
+                self._persist_root_cause_match(
+                    source_event_id=event.source_event_id, occurred_utc=event.occurred_utc,
+                    database_name=event.database, threshold_ms=event.threshold_ms,
+                    duration_ms=event.duration_ms, reads=event.reads, writes=event.writes,
+                    candidate=candidate, actual=result.get("actual") or {},
+                )
+                self.messages.put(("root_cause_saved",))
+            except Exception as exc:
+                self.log.info("Không tự động lưu được nguyên nhân chậm cho %s: %s", event.source_event_id, exc)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def refresh_root_cause_reports(self):
+        for item in self.rootcause_tree.get_children(): self.rootcause_tree.delete(item)
+        self._rootcause_row_map = {}
+        for row in self.storage.list_root_cause_reports():
+            item_id = self.rootcause_tree.insert("", "end", values=(
+                self._local(row["occurred_utc"]), row["database_name"], row["pattern"], row["object_name"],
+                row["threshold_ms"], f'{row["duration_ms"]:.0f}', row["reads"], row["writes"],
+                f'{row["similarity"] * 100:.0f}%' if row["similarity"] is not None else "",
+                row["missing_index_count"],
+            ))
+            self._rootcause_row_map[item_id] = row
+        self._set_root_cause_detail_text("Chưa chọn dòng nào." if self.rootcause_tree.get_children() else "Chưa có báo cáo nào được lưu.")
+
+    def _set_root_cause_detail_text(self, text):
+        self.rootcause_detail_text.configure(state="normal")
+        self.rootcause_detail_text.delete("1.0", "end")
+        self.rootcause_detail_text.insert("1.0", text)
+        self.rootcause_detail_text.configure(state="disabled")
+
+    def _on_root_cause_report_select(self, event=None):
+        selection = self.rootcause_tree.selection()
+        if not selection:
+            self._set_root_cause_detail_text("Chưa chọn dòng nào.")
+            return
+        row = self._rootcause_row_map.get(selection[0])
+        if not row:
+            return
+        self._set_root_cause_detail_text(row["detail_text"])
+
+    def export_root_cause_csv(self):
+        path = filedialog.asksaveasfilename(
+            title="Xuất Báo cáo nguyên nhân chậm", defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=f"root_cause_report_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+        )
+        if not path:
+            return
+        try:
+            count = self.storage.export_root_cause_csv(path, timezone_name=self.config_store.get().timezone)
+            messagebox.showinfo("Đã xuất báo cáo", f"Đã xuất {count} dòng ra {path}")
+        except Exception as exc:
+            messagebox.showerror("Xuất báo cáo thất bại", str(exc))
+
+    def refresh_daily_report(self):
+        try:
+            config = self.save_settings(quiet=True)
+            tz = ZoneInfo(config.timezone)
+            start = datetime.strptime(self.daily_from_var.get(), "%Y-%m-%d %H:%M").replace(tzinfo=tz).astimezone(timezone.utc)
+            end = datetime.strptime(self.daily_to_var.get(), "%Y-%m-%d %H:%M").replace(tzinfo=tz).astimezone(timezone.utc)
+            if end <= start:
+                raise ValueError("Thời điểm Đến phải sau thời điểm Từ")
+        except Exception as exc:
+            self.daily_report_status_var.set(str(exc))
+            return
+        rows = self.storage.daily_report_rows(start, end)
+        groups = {}
+        for r in rows:
+            occurred = datetime.fromisoformat(r["occurred_utc"])
+            if occurred.tzinfo is None:
+                occurred = occurred.replace(tzinfo=timezone.utc)
+            day = occurred.astimezone(tz).strftime("%Y-%m-%d")
+            key = (day, r["database_name"], r["pattern"])
+            g = groups.get(key)
+            if g is None:
+                g = groups[key] = {
+                    "day": day, "database_name": r["database_name"], "pattern": r["pattern"],
+                    "slow_count": 0, "durations": [], "min_threshold_ms": r["threshold_ms"],
+                    "max_threshold_ms": r["threshold_ms"], "missing_index_count": 0,
+                    "missing_index_statements": set(),
+                }
+            g["slow_count"] += 1
+            g["durations"].append(r["duration_ms"])
+            g["min_threshold_ms"] = min(g["min_threshold_ms"], r["threshold_ms"])
+            g["max_threshold_ms"] = max(g["max_threshold_ms"], r["threshold_ms"])
+            g["missing_index_count"] = max(g["missing_index_count"], r["missing_index_count"])
+            if r["missing_index_statements"]:
+                g["missing_index_statements"].add(r["missing_index_statements"])
+        self._daily_report_groups = []
+        for g in groups.values():
+            durations = g["durations"]
+            g["avg_duration_ms"] = sum(durations) / len(durations)
+            g["max_duration_ms"] = max(durations)
+            g["missing_index_statements"] = "\n\n".join(sorted(g["missing_index_statements"]))
+            self._daily_report_groups.append(g)
+        self._daily_report_groups.sort(key=lambda g: (g["day"], g["slow_count"]), reverse=True)
+        self._show_daily_report()
+        self.daily_report_status_var.set(
+            f"Đã tổng hợp {len(rows)} lần vượt ngưỡng thành {len(self._daily_report_groups)} dòng theo ngày/database/mẫu."
+        )
+
+    def _show_daily_report(self):
+        for item in self.daily_tree.get_children(): self.daily_tree.delete(item)
+        self._daily_row_map = {}
+        for g in self._daily_report_groups:
+            item_id = self.daily_tree.insert("", "end", values=(
+                g["day"], g["database_name"], self._preview_line(g["pattern"]), g["slow_count"],
+                f'{g["avg_duration_ms"]:.0f}', f'{g["max_duration_ms"]:.0f}',
+                g["min_threshold_ms"], g["max_threshold_ms"], g["missing_index_count"],
+            ))
+            self._daily_row_map[item_id] = g
+        self._set_daily_detail_text(
+            "Chưa chọn dòng nào." if self._daily_report_groups else "Không có lần vượt ngưỡng nào trong khoảng đã chọn."
+        )
+
+    def _set_daily_detail_text(self, text):
+        self.daily_detail_text.configure(state="normal")
+        self.daily_detail_text.delete("1.0", "end")
+        self.daily_detail_text.insert("1.0", text)
+        self.daily_detail_text.configure(state="disabled")
+
+    def _on_daily_report_select(self, event=None):
+        selection = self.daily_tree.selection()
+        if not selection:
+            self._set_daily_detail_text("Chưa chọn dòng nào.")
+            return
+        g = self._daily_row_map.get(selection[0])
+        if not g:
+            return
+        text = g["missing_index_statements"] or "SQL Server không gợi ý thiếu index cho mẫu này (hoặc chưa có root-cause nào được tự động khớp)."
+        self._set_daily_detail_text(f"{g['pattern']}\n\n{text}")
+
+    def export_daily_report_csv(self):
+        if not self._daily_report_groups:
+            messagebox.showwarning("Chưa có dữ liệu", "Hãy bấm Tải báo cáo trước khi xuất.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Xuất Báo cáo theo ngày", defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=f"daily_slow_report_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.writer(handle)
+                writer.writerow([
+                    "day", "database", "pattern", "slow_count", "avg_duration_ms", "max_duration_ms",
+                    "min_threshold_ms", "max_threshold_ms", "missing_index_count",
+                    "missing_index_statements_verbatim",
+                ])
+                for g in self._daily_report_groups:
+                    writer.writerow([
+                        g["day"], g["database_name"], g["pattern"], g["slow_count"],
+                        round(g["avg_duration_ms"], 3), round(g["max_duration_ms"], 3),
+                        g["min_threshold_ms"], g["max_threshold_ms"], g["missing_index_count"],
+                        g["missing_index_statements"],
+                    ])
+            messagebox.showinfo("Đã xuất báo cáo", f"Đã xuất {len(self._daily_report_groups)} dòng ra {path}")
+        except Exception as exc:
+            messagebox.showerror("Xuất báo cáo thất bại", str(exc))
 
     def refresh_overview(self):
         try:
@@ -835,9 +1191,9 @@ class App:
             return None
         return "break"
 
-    def _sort_overview_tree(self, column):
-        reverse = self._overview_sort_state.get(column, False)
-        items = [(self.overview_tree.set(item, column), item) for item in self.overview_tree.get_children("")]
+    def _sort_tree(self, tree, column, sort_state):
+        reverse = sort_state.get(column, False)
+        items = [(tree.set(item, column), item) for item in tree.get_children("")]
 
         def sort_key(pair):
             value = pair[0]
@@ -848,10 +1204,12 @@ class App:
 
         items.sort(key=sort_key, reverse=reverse)
         for index, (_, item) in enumerate(items):
-            self.overview_tree.move(item, "", index)
-        self._overview_sort_state = {column: not reverse}
+            tree.move(item, "", index)
+        sort_state.clear()
+        sort_state[column] = not reverse
 
-        self.overview_status_var.set(f"Đã tải {len(rows)} mẫu từ Query Store. Số liệu là dữ liệu tổng hợp của nguồn.{suffix}")
+    def _sort_overview_tree(self, column):
+        self._sort_tree(self.overview_tree, column, self._overview_sort_state)
 
     def export_overview_pdf(self):
         if not self._last_overview_rows:

@@ -39,6 +39,27 @@ class Storage:
                 updated_utc TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS root_cause_reports (
+                id INTEGER PRIMARY KEY,
+                source_event_id TEXT NOT NULL,
+                query_id TEXT NOT NULL DEFAULT '',
+                saved_utc TEXT NOT NULL,
+                occurred_utc TEXT NOT NULL,
+                database_name TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                object_name TEXT NOT NULL DEFAULT '',
+                threshold_ms INTEGER NOT NULL,
+                duration_ms REAL NOT NULL,
+                reads INTEGER NOT NULL DEFAULT 0,
+                writes INTEGER NOT NULL DEFAULT 0,
+                rows_returned INTEGER,
+                similarity REAL,
+                missing_index_count INTEGER NOT NULL DEFAULT 0,
+                missing_index_statements TEXT NOT NULL DEFAULT '',
+                detail_text TEXT NOT NULL DEFAULT '',
+                UNIQUE(source_event_id, query_id)
+            );
+            CREATE INDEX IF NOT EXISTS ix_root_cause_time ON root_cause_reports(occurred_utc);
         """)
         columns = {row[1] for row in self._db.execute("PRAGMA table_info(events)").fetchall()}
         if "data_scope" not in columns:
@@ -75,7 +96,7 @@ class Storage:
     def list_slow(self, limit=500):
         with self._lock:
             return self._db.execute(
-                """SELECT occurred_utc, database_name, pattern, duration_ms, threshold_ms,
+                """SELECT source_event_id, occurred_utc, database_name, pattern, duration_ms, threshold_ms,
                           event_name, data_scope, reads, writes, category, rows_returned
                    FROM events WHERE is_slow=1 ORDER BY occurred_utc DESC LIMIT ?""", (limit,)
             ).fetchall()
@@ -105,6 +126,76 @@ class Storage:
                                  round(r["avg_duration_ms"], 3), round(r["max_duration_ms"], 3),
                                  latest, timezone_name, r["min_threshold_ms"], r["max_threshold_ms"]])
         return len(rows)
+
+    def save_root_cause_report(self, data: dict) -> None:
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO root_cause_reports(
+                       source_event_id, query_id, saved_utc, occurred_utc, database_name, pattern,
+                       object_name, threshold_ms, duration_ms, reads, writes, rows_returned, similarity,
+                       missing_index_count, missing_index_statements, detail_text)
+                   VALUES (:source_event_id, :query_id, :saved_utc, :occurred_utc, :database_name, :pattern,
+                           :object_name, :threshold_ms, :duration_ms, :reads, :writes, :rows_returned, :similarity,
+                           :missing_index_count, :missing_index_statements, :detail_text)
+                   ON CONFLICT(source_event_id, query_id) DO UPDATE SET
+                       saved_utc=excluded.saved_utc, threshold_ms=excluded.threshold_ms,
+                       duration_ms=excluded.duration_ms, reads=excluded.reads, writes=excluded.writes,
+                       rows_returned=excluded.rows_returned, similarity=excluded.similarity,
+                       missing_index_count=excluded.missing_index_count,
+                       missing_index_statements=excluded.missing_index_statements,
+                       detail_text=excluded.detail_text""",
+                data,
+            )
+            self._db.commit()
+
+    def list_root_cause_reports(self, limit=500):
+        with self._lock:
+            return self._db.execute(
+                """SELECT source_event_id, query_id, saved_utc, occurred_utc, database_name, pattern,
+                          object_name, threshold_ms, duration_ms, reads, writes, rows_returned, similarity,
+                          missing_index_count, missing_index_statements, detail_text
+                   FROM root_cause_reports ORDER BY occurred_utc DESC LIMIT ?""", (limit,)
+            ).fetchall()
+
+    def export_root_cause_csv(self, path: Path, timezone_name="UTC"):
+        rows = self.list_root_cause_reports(limit=100000)
+        display_tz = ZoneInfo(timezone_name)
+        with Path(path).open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                "occurred_time", "database", "pattern", "object_name", "threshold_ms", "duration_ms",
+                "reads", "writes", "rows_returned", "similarity_to_query_store", "missing_index_count",
+                "missing_index_statements_verbatim",
+            ])
+            for r in rows:
+                occurred = datetime.fromisoformat(r["occurred_utc"]).astimezone(display_tz).isoformat()
+                writer.writerow([
+                    occurred, r["database_name"], r["pattern"], r["object_name"], r["threshold_ms"],
+                    round(r["duration_ms"], 3), r["reads"], r["writes"], r["rows_returned"],
+                    r["similarity"], r["missing_index_count"], r["missing_index_statements"],
+                ])
+        return len(rows)
+
+    def daily_report_rows(self, start_utc: datetime, end_utc: datetime):
+        """Raw slow-alert rows in range, each enriched with the best-matching
+        (highest-similarity) auto-saved root-cause report if one exists, so a
+        daily rollup can be built in Python using the caller's display
+        timezone (SQLite cannot group by a non-UTC calendar day)."""
+        with self._lock:
+            return self._db.execute(
+                """SELECT e.source_event_id, e.occurred_utc, e.database_name, e.pattern,
+                          e.duration_ms, e.threshold_ms,
+                          COALESCE((SELECT r.missing_index_count FROM root_cause_reports r
+                                    WHERE r.source_event_id = e.source_event_id
+                                    ORDER BY r.similarity DESC LIMIT 1), 0) AS missing_index_count,
+                          COALESCE((SELECT r.missing_index_statements FROM root_cause_reports r
+                                    WHERE r.source_event_id = e.source_event_id
+                                    ORDER BY r.similarity DESC LIMIT 1), '') AS missing_index_statements
+                   FROM events e
+                   WHERE e.is_slow=1 AND e.occurred_utc >= ? AND e.occurred_utc < ?
+                   ORDER BY e.occurred_utc""",
+                (start_utc.astimezone(timezone.utc).isoformat(), end_utc.astimezone(timezone.utc).isoformat()),
+            ).fetchall()
 
     def get_checkpoint(self, key):
         with self._lock:
